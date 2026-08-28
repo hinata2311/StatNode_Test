@@ -1,0 +1,203 @@
+import os
+import sys
+import httpx
+from dotenv import load_dotenv
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+
+# Shared fertilizer recommendation engine - the SAME module the dashboard
+# uses, so the bot and dashboard can never give a farmer two different
+# bag counts for the same soil reading. See Shared/recommendation_engine.py.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from Shared.recommendation_engine import get_farmer_recommendation
+
+load_dotenv()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+# Address of the FastAPI backend. Change this if it runs somewhere else.
+API_URL = "http://127.0.0.1:8000"
+
+
+def decode_start_param(param):
+    """Reverses encode_start_param() from generate_qr.py.
+    Returns (lat, lng) or None if this isn't a location-encoded param
+    (a plain /start with no QR scan, or a malformed link).
+    """
+    if not param or not param.startswith("loc_"):
+        return None
+    try:
+        _, lat_str, lng_str = param.split("_")
+        lat = float(lat_str.replace("p", "."))
+        lng = float(lng_str.replace("p", "."))
+        return lat, lng
+    except (ValueError, IndexError):
+        return None
+
+
+main_menu = ReplyKeyboardMarkup(
+    [["📋 ពិនិត្យដី"]],
+    resize_keyboard=True
+)
+
+confirm_menu = ReplyKeyboardMarkup(
+    [["✅ បាទ ចាស ភ្ជាប់ខ្ញុំជាមួយគំរូនេះ"]],
+    resize_keyboard=True
+)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Two paths:
+      1. Opened via a plot's QR code (/start carries a location parameter)
+         -> show the map pin + ask for confirmation before linking
+      2. Opened normally (typed /start, or tapped an old link with no param)
+         -> if already linked to a plot, go straight to normal welcome
+         -> if never linked, ask them to scan their plot's QR code first
+    """
+    user_id = update.effective_user.id
+    param = context.args[0] if context.args else None
+    location = decode_start_param(param)
+
+    if location:
+        lat, lng = location
+        context.user_data["pending_lat"] = lat
+        context.user_data["pending_lng"] = lng
+
+        await update.message.reply_text(
+            "សូមស្វាគមន៍មកកាន់ StatNode! អ្នកកំពុងភ្ជាប់ជាមួយគំរូនេះ។"
+        )
+        await context.bot.send_location(
+            chat_id=update.effective_chat.id, latitude=lat, longitude=lng
+        )
+        await update.message.reply_text(
+            "តើនេះជាការត្រួតពិនិត្យរបស់អ្នកមែនទេ?",
+            reply_markup=confirm_menu,
+        )
+        return
+
+    # No location in this /start - check whether this user already linked
+    # a plot in a previous session
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(f"{API_URL}/link/{user_id}")
+            if r.status_code == 200:
+                await update.message.reply_text(
+                    "👋 សូមស្វាគមន៍មកកាន់ StatNode Soil Bot!\nវាយ /check ដើម្បីមើលគំរូលទ្ធផលដី",
+                    reply_markup=main_menu,
+                )
+                return
+    except httpx.RequestError:
+        pass  # backend unreachable - fall through to the QR-scan message below
+
+    await update.message.reply_text(
+        "សូមស្កេន QR កូដនៅគំរូរបស់អ្នកជាមុនសិន ដើម្បីភ្ជាប់គណនីរបស់អ្នកជាមួយគំរូត្រឹមត្រូវ។"
+    )
+
+
+async def confirm_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles the confirmation button tap after a QR scan - permanently
+    links this Telegram user to the plot location shown on the map.
+    """
+    lat = context.user_data.get("pending_lat")
+    lng = context.user_data.get("pending_lng")
+    user_id = update.effective_user.id
+
+    if lat is None or lng is None:
+        await update.message.reply_text(
+            "⚠️ មិនមានទីតាំងសម្រាប់ភ្ជាប់ទេ។ សូមស្កេន QR កូដម្តងទៀត។"
+        )
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.post(
+                f"{API_URL}/link",
+                json={"telegram_user_id": user_id, "plot_lat": lat, "plot_lng": lng},
+            )
+            r.raise_for_status()
+
+        await update.message.reply_text(
+            "✅ អ្នកត្រូវបានភ្ជាប់ដោយជោគជ័យ។ ចុចប៊ូតុងខាងក្រោមដើម្បីទទួលបានអនុសាសន៍។",
+            reply_markup=main_menu,
+        )
+        context.user_data.pop("pending_lat", None)
+        context.user_data.pop("pending_lng", None)
+    except httpx.RequestError:
+        await update.message.reply_text(
+            "⚠️ មិនអាចភ្ជាប់ទៅម៉ាស៊ីនមេបានទេ។ សូមព្យាយាមម្តងទៀត។"
+        )
+
+
+async def check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Fetches the reading nearest to THIS farmer's confirmed plot - not just
+    the newest reading in the whole database. Requires the farmer to have
+    already completed the QR-code confirmation flow at least once.
+
+    The actual recommendation text is generated by Shared/recommendation_engine.py
+    - the SAME engine the dashboard uses - not computed here, so the bot
+    and dashboard can never disagree on what a given soil reading means.
+    """
+    user_id = update.effective_user.id
+
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(f"{API_URL}/recommendations/{user_id}")
+            if r.status_code == 404:
+                await update.message.reply_text(
+                    "សូមស្កេន QR កូដនៅគំរូរបស់អ្នកជាមុនសិន ដើម្បីមើលលទ្ធផល។"
+                )
+                return
+            r.raise_for_status()
+            data = r.json()
+
+        message = get_farmer_recommendation(
+            n_ppm=data["n_ppm"],
+            p_ppm=data["p_ppm"],
+            k_ppm=data["k_ppm"],
+            field_area_ha=data["field_area_ha"],
+            ph_val=data["ph_val"],
+            moisture_val=data["moisture_val"],
+        )
+
+        temperature = data.get("temperature")
+        ec = data.get("ec")
+        if temperature is not None or ec is not None:
+            message += "\n\n<i>ទិន្នន័យបន្ថែម (ព័ត៌មានយោង)៖</i>"
+            if temperature is not None:
+                message += f"\nសីតុណ្ហភាព៖ {temperature}°C"
+            if ec is not None:
+                message += f"\nជាតិអំបិលក្នុងដី (EC)៖ {ec} µS/cm"
+
+        # parse_mode="HTML" is required here - the new message format
+        # (Shared/messages.py) uses <b>, <code>, <i> tags. Without this,
+        # Telegram would show the literal tag characters instead of
+        # rendering bold/monospace/italic text.
+        await update.message.reply_text(message, parse_mode="HTML")
+
+    except httpx.RequestError:
+        await update.message.reply_text(
+            "⚠️ មិនអាចភ្ជាប់ទៅម៉ាស៊ីនមេបានទេ។ សូមប្រាកដថា Backend កំពុងដំណើរការ។"
+        )
+
+
+async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    if text == "📋 ពិនិត្យដី":
+        await check(update, context)
+    elif text == "✅ បាទ ចាស ភ្ជាប់ខ្ញុំជាមួយគំរូនេះ":
+        await confirm_link(update, context)
+
+
+def main():
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("check", check))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_button))
+
+    print("Bot is running...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
